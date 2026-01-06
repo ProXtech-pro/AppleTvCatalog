@@ -30,3 +30,7 @@ python atv2.py
 Notes
  - `tkinter` is included with standard Python on Windows.
  - Use the DB buttons to open/create the SQLite catalog; configuration is saved to the DB.
+
+Environment variables
+ - `ATV_UTSCF` and `ATV_UTSK`: override the Apple TV API tokens if needed. You can place them in a `.env` file in the project root.
+

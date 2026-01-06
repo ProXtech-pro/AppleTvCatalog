@@ -32,7 +32,13 @@ import sys
 import re
 import sqlite3
 import logging
+import os
 from typing import List, Dict, Optional, Tuple
+from dotenv import load_dotenv
+load_dotenv()
+DEFAULT_UTSCF = os.environ.get("ATV_UTSCF", "OjAAAAAAAAA~")
+DEFAULT_UTSK = os.environ.get("ATV_UTSK", "6e3013c6d6fae3c2::::::baf1a0dbeffe95a4")
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -75,8 +81,10 @@ def request_json_with_retry(
                 raise requests.HTTPError(f"HTTP {r.status_code}")
             r.raise_for_status()
             return r.json()
-        except Exception:
+        except Exception as e:
+            logger.warning("request_json_with_retry attempt %s failed for %s: %s", attempt, url, e)
             if attempt >= retries:
+                logger.exception("request_json_with_retry final failure for %s", url)
                 return None
             time.sleep(0.6 * (2 ** attempt))
     return None
@@ -92,9 +100,13 @@ def download_html(url: str, lang: str = "it-IT") -> str:
         "Accept-Language": f"{lang},{lang.split('-')[0]};q=0.9,en-US;q=0.8,en;q=0.7",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
-    r = requests.get(url, headers=headers, timeout=20)
-    r.raise_for_status()
-    return r.text
+    try:
+        r = requests.get(url, headers=headers, timeout=20)
+        r.raise_for_status()
+        return r.text
+    except Exception as e:
+        logger.exception("download_html failed for %s: %s", url, e)
+        raise
 
 
 # Basic logging
@@ -203,8 +215,8 @@ class ATVSearch:
             "locale": "en-US",
             "pfm": "windows",
             "sf": self.storefront_id,
-            "utscf": "OjAAAAAAAAA~",
-            "utsk": "6e3013c6d6fae3c2::::::baf1a0dbeffe95a4",
+            "utscf": DEFAULT_UTSCF,
+            "utsk": DEFAULT_UTSK,
             "v": "90",
             "caller": "js",
             "suppressAuthentication": "true",
@@ -216,8 +228,8 @@ class ATVSearch:
             return None
 
         params = {
-            "utscf": "OjAAAAAAAAA~",
-            "utsk": "6e3013c6d6fae3c2::::::baf1a0dbeffe95a4",
+            "utscf": DEFAULT_UTSCF,
+            "utsk": DEFAULT_UTSK,
             "caller": "web",
             "sf": "143441",
             "v": "56",
