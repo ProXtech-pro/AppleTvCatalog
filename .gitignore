@@ -1,0 +1,22 @@
+﻿# Python
+__pycache__/
+*.pyc
+
+# Virtual environments
+.venv/
+venv/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Database & exports
+*.db
+*.sqlite
+*.sqlite3
+*.html
+*.csv
+*.tsv
+
+# Secrets
+.env
