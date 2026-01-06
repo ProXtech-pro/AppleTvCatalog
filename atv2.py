@@ -31,7 +31,14 @@ import csv
 import sys
 import re
 import sqlite3
+import logging
+import os
 from typing import List, Dict, Optional, Tuple
+from dotenv import load_dotenv
+load_dotenv()
+DEFAULT_UTSCF = os.environ.get("ATV_UTSCF", "OjAAAAAAAAA~")
+DEFAULT_UTSK = os.environ.get("ATV_UTSK", "6e3013c6d6fae3c2::::::baf1a0dbeffe95a4")
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -74,8 +81,10 @@ def request_json_with_retry(
                 raise requests.HTTPError(f"HTTP {r.status_code}")
             r.raise_for_status()
             return r.json()
-        except Exception:
+        except Exception as e:
+            logger.warning("request_json_with_retry attempt %s failed for %s: %s", attempt, url, e)
             if attempt >= retries:
+                logger.exception("request_json_with_retry final failure for %s", url)
                 return None
             time.sleep(0.6 * (2 ** attempt))
     return None
@@ -91,9 +100,18 @@ def download_html(url: str, lang: str = "it-IT") -> str:
         "Accept-Language": f"{lang},{lang.split('-')[0]};q=0.9,en-US;q=0.8,en;q=0.7",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
-    r = requests.get(url, headers=headers, timeout=20)
-    r.raise_for_status()
-    return r.text
+    try:
+        r = requests.get(url, headers=headers, timeout=20)
+        r.raise_for_status()
+        return r.text
+    except Exception as e:
+        logger.exception("download_html failed for %s: %s", url, e)
+        raise
+
+
+# Basic logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
 
 
 def extract_seasons_from_html(html: str) -> Optional[int]:
@@ -197,8 +215,8 @@ class ATVSearch:
             "locale": "en-US",
             "pfm": "windows",
             "sf": self.storefront_id,
-            "utscf": "OjAAAAAAAAA~",
-            "utsk": "6e3013c6d6fae3c2::::::baf1a0dbeffe95a4",
+            "utscf": DEFAULT_UTSCF,
+            "utsk": DEFAULT_UTSK,
             "v": "90",
             "caller": "js",
             "suppressAuthentication": "true",
@@ -210,8 +228,8 @@ class ATVSearch:
             return None
 
         params = {
-            "utscf": "OjAAAAAAAAA~",
-            "utsk": "6e3013c6d6fae3c2::::::baf1a0dbeffe95a4",
+            "utscf": DEFAULT_UTSCF,
+            "utsk": DEFAULT_UTSK,
             "caller": "web",
             "sf": "143441",
             "v": "56",
@@ -236,7 +254,7 @@ class ATVSearch:
                 sid = region_data.get("storefrontId")
                 return str(sid) if sid is not None else None
         except Exception as e:
-            print(f"Error fetching storefronts: {e}", file=sys.stderr)
+            logger.exception(f"Error fetching storefronts: {e}")
         return None
 
     def search(self, term: str) -> List[Dict]:
@@ -432,6 +450,8 @@ class CatalogDB:
     def __init__(self, db_path: str):
         self.db_path = db_path
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        # Use a re-entrant lock to protect DB access across threads
+        self.lock = threading.RLock()
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
@@ -469,59 +489,61 @@ class CatalogDB:
 
 
     def _init_schema(self):
-        self.conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS items (
-                atv_id TEXT PRIMARY KEY,
-                atv_kind TEXT,
-                title TEXT,
-                atv_type TEXT,
-                url TEXT,
-                storefront_id TEXT,
-                last_source_query TEXT,
-                seasons_count INTEGER,
+        with self.lock:
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS items (
+                    atv_id TEXT PRIMARY KEY,
+                    atv_kind TEXT,
+                    title TEXT,
+                    atv_type TEXT,
+                    url TEXT,
+                    storefront_id TEXT,
+                    last_source_query TEXT,
+                    seasons_count INTEGER,
 
-                tmdb_id TEXT,
-                tmdb_type TEXT,
-                tmdb_title TEXT,
-                tmdb_year TEXT,
-                tmdb_confidence REAL,
-                tmdb_genres TEXT,
-                tmdb_overview TEXT,
-                tmdb_vote_avg REAL,
-                tmdb_vote_count INTEGER,
-                tmdb_popularity REAL,
+                    tmdb_id TEXT,
+                    tmdb_type TEXT,
+                    tmdb_title TEXT,
+                    tmdb_year TEXT,
+                    tmdb_confidence REAL,
+                    tmdb_genres TEXT,
+                    tmdb_overview TEXT,
+                    tmdb_vote_avg REAL,
+                    tmdb_vote_count INTEGER,
+                    tmdb_popularity REAL,
 
-                created_at TEXT DEFAULT (datetime('now')),
-                updated_at TEXT DEFAULT (datetime('now'))
-            );
-            """
-        )
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_items_kind ON items(atv_kind);")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_items_tmdb_id ON items(tmdb_id);")
+                    created_at TEXT DEFAULT (datetime('now')),
+                    updated_at TEXT DEFAULT (datetime('now'))
+                );
+                """
+            )
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_items_kind ON items(atv_kind);")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_items_tmdb_id ON items(tmdb_id);")
 
-        self.conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT,
-                updated_at TEXT DEFAULT (datetime('now'))
-            );
-            """
-        )
-        self.conn.commit()
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT,
+                    updated_at TEXT DEFAULT (datetime('now'))
+                );
+                """
+            )
+            self.conn.commit()
 
     def set_setting(self, key: str, value: str):
-        self.conn.execute(
-            """
-            INSERT INTO settings(key, value) VALUES(?, ?)
-            ON CONFLICT(key) DO UPDATE SET
-                value=excluded.value,
-                updated_at=datetime('now');
-            """,
-            (key, value),
-        )
-        self.conn.commit()
+        with self.lock:
+            self.conn.execute(
+                """
+                INSERT INTO settings(key, value) VALUES(?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value=excluded.value,
+                    updated_at=datetime('now');
+                """,
+                (key, value),
+            )
+            self.conn.commit()
 
     def get_setting(self, key: str, default: str = "") -> str:
         cur = self.conn.execute("SELECT value FROM settings WHERE key=? LIMIT 1;", (key,))
@@ -531,62 +553,63 @@ class CatalogDB:
     def upsert_item(self, item: Dict, storefront_id: str):
         atv_id = item.get("id") or ""
         if not atv_id:
-            return
+            with self.lock:
+                self.conn.execute(
+                    """
+                    INSERT INTO items (
+                        atv_id, atv_kind, title, atv_type, url, storefront_id, last_source_query, seasons_count,
+                        tmdb_id, tmdb_type, tmdb_title, tmdb_year, tmdb_confidence, tmdb_genres, tmdb_overview,
+                        tmdb_vote_avg, tmdb_vote_count, tmdb_popularity
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(atv_id) DO UPDATE SET
+                        atv_kind=excluded.atv_kind,
+                        title=excluded.title,
+                        atv_type=excluded.atv_type,
+                        url=excluded.url,
+                        storefront_id=excluded.storefront_id,
+                        last_source_query=excluded.last_source_query,
+                        seasons_count=COALESCE(excluded.seasons_count, items.seasons_count),
 
-        sc = item.get("seasons_count")
-        try:
-            sc_int = int(sc) if sc not in (None, "", " ") else None
-        except Exception:
-            sc_int = None
+                        tmdb_id=COALESCE(excluded.tmdb_id, items.tmdb_id),
+                        tmdb_type=COALESCE(excluded.tmdb_type, items.tmdb_type),
+                        tmdb_title=COALESCE(excluded.tmdb_title, items.tmdb_title),
+                        tmdb_year=COALESCE(excluded.tmdb_year, items.tmdb_year),
+                        tmdb_confidence=COALESCE(excluded.tmdb_confidence, items.tmdb_confidence),
+                        tmdb_genres=COALESCE(excluded.tmdb_genres, items.tmdb_genres),
+                        tmdb_overview=CASE
+                            WHEN excluded.tmdb_overview IS NOT NULL AND excluded.tmdb_overview <> '' THEN excluded.tmdb_overview
+                            ELSE items.tmdb_overview
+                        END,
+                        tmdb_vote_avg=COALESCE(excluded.tmdb_vote_avg, items.tmdb_vote_avg),
+                        tmdb_vote_count=COALESCE(excluded.tmdb_vote_count, items.tmdb_vote_count),
+                        tmdb_popularity=COALESCE(excluded.tmdb_popularity, items.tmdb_popularity),
 
-        def to_float(v):
-            try:
-                if v is None or v == "":
-                    return None
-                return float(v)
-            except Exception:
-                return None
+                        updated_at=datetime('now')
+                    ;
+                    "",
+                    (
+                        atv_id,
+                        item.get("atv_kind") or "",
+                        item.get("title") or "",
+                        item.get("type") or "",
+                        item.get("url") or "",
+                        storefront_id or "",
+                        item.get("source_query") or "",
+                        sc_int,
 
-        def to_int(v):
-            try:
-                if v is None or v == "":
-                    return None
-                return int(float(v))
-            except Exception:
-                return None
-
-        tmdb_conf = to_float(item.get("tmdb_confidence"))
-        tmdb_vote_avg = to_float(item.get("tmdb_vote_avg"))
-        tmdb_vote_count = to_int(item.get("tmdb_vote_count"))
-        tmdb_popularity = to_float(item.get("tmdb_popularity"))
-
-        self.conn.execute(
-            """
-            INSERT INTO items (
-                atv_id, atv_kind, title, atv_type, url, storefront_id, last_source_query, seasons_count,
-                tmdb_id, tmdb_type, tmdb_title, tmdb_year, tmdb_confidence, tmdb_genres, tmdb_overview,
-                tmdb_vote_avg, tmdb_vote_count, tmdb_popularity
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(atv_id) DO UPDATE SET
-                atv_kind=excluded.atv_kind,
-                title=excluded.title,
-                atv_type=excluded.atv_type,
-                url=excluded.url,
-                storefront_id=excluded.storefront_id,
-                last_source_query=excluded.last_source_query,
-                seasons_count=COALESCE(excluded.seasons_count, items.seasons_count),
-
-                tmdb_id=COALESCE(excluded.tmdb_id, items.tmdb_id),
-                tmdb_type=COALESCE(excluded.tmdb_type, items.tmdb_type),
-                tmdb_title=COALESCE(excluded.tmdb_title, items.tmdb_title),
-                tmdb_year=COALESCE(excluded.tmdb_year, items.tmdb_year),
-                tmdb_confidence=COALESCE(excluded.tmdb_confidence, items.tmdb_confidence),
-                tmdb_genres=COALESCE(excluded.tmdb_genres, items.tmdb_genres),
-                tmdb_overview=CASE
-                    WHEN excluded.tmdb_overview IS NOT NULL AND excluded.tmdb_overview <> '' THEN excluded.tmdb_overview
-                    ELSE items.tmdb_overview
-                END,
+                        item.get("tmdb_id") or None,
+                        item.get("tmdb_type") or None,
+                        item.get("tmdb_title") or None,
+                        item.get("tmdb_year") or None,
+                        tmdb_conf,
+                        item.get("tmdb_genres") or None,
+                        item.get("tmdb_overview") or None,
+                        tmdb_vote_avg,
+                        tmdb_vote_count,
+                        tmdb_popularity,
+                    )
+                )
                 tmdb_vote_avg=COALESCE(excluded.tmdb_vote_avg, items.tmdb_vote_avg),
                 tmdb_vote_count=COALESCE(excluded.tmdb_vote_count, items.tmdb_vote_count),
                 tmdb_popularity=COALESCE(excluded.tmdb_popularity, items.tmdb_popularity),
@@ -618,9 +641,13 @@ class CatalogDB:
         )
 
     def bulk_upsert(self, items: List[Dict], storefront_id: str):
-        for it in items:
-            self.upsert_item(it, storefront_id)
-        self.conn.commit()
+        with self.lock:
+            for it in items:
+                self.upsert_item(it, storefront_id)
+            try:
+                self.conn.commit()
+            except Exception:
+                pass
 
     def fetch_items(self, search: str = "", limit: int = 5000, offset: int = 0) -> List[dict]:
 		   
